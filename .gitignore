@@ -5,3 +5,4 @@ dist
 *.log
 scripts/shots
 .DS_Store
+tsconfig.tsbuildinfo
