@@ -72,9 +72,62 @@ describe("quota retry helper", () => {
         { sleep },
       ),
     ).rejects.toBe(last);
-    // 1 initial attempt + 6 retries (the default cap).
+    // 1 initial attempt + 6 retries (the default cap). The error's 1s
+    // hint is under the 10s floor, so every wait is the 65s default
+    // plus the 2s buffer (the floor behaviour is covered directly
+    // below; this test's substance is the cap and the final throw).
     expect(attempts).toBe(7);
-    expect(delays).toEqual([3_000, 3_000, 3_000, 3_000, 3_000, 3_000]);
+    expect(delays).toEqual([
+      67_000, 67_000, 67_000, 67_000, 67_000, 67_000,
+    ]);
+  });
+
+  it("treats a near zero server hint as unusable and waits the default", async () => {
+    const { delays, sleep } = fakeSleep();
+    let attempts = 0;
+    const result = await withQuotaRetry(
+      async () => {
+        attempts++;
+        if (attempts === 1) {
+          // The exact shape seen live: RetryInfo retryDelay "0s".
+          throw quotaError(
+            '[429] RESOURCE_EXHAUSTED: quota exceeded. RetryInfo retryDelay: "0s"',
+          );
+        }
+        if (attempts === 2) {
+          throw quotaError(
+            "[429] Quota exceeded. Please retry in 334.9ms.",
+          );
+        }
+        return "ok";
+      },
+      { sleep },
+    );
+    expect(result).toBe("ok");
+    expect(attempts).toBe(3);
+    // Both hints are under the floor: 65s default + 2s buffer, twice.
+    expect(delays).toEqual([67_000, 67_000]);
+  });
+
+  it("honours a parsed delay of 10s or more as before", async () => {
+    const { delays, sleep } = fakeSleep();
+    let attempts = 0;
+    const result = await withQuotaRetry(
+      async () => {
+        attempts++;
+        if (attempts === 1) {
+          throw quotaError(
+            "[429] Quota exceeded. Please retry in 55s.",
+          );
+        }
+        return "ok";
+      },
+      { sleep },
+    );
+    expect(result).toBe("ok");
+    expect(attempts).toBe(2);
+    // Parsed 55s + 2s buffer, not replaced by the default.
+    expect(delays).toEqual([57_000]);
   });
 
   it("classifies quota errors and parses retry delays", () => {
@@ -90,6 +143,12 @@ describe("quota retry helper", () => {
         new Error('RetryInfo retryDelay: "55s"'),
       ),
     ).toBe(55_000);
+    expect(
+      parseRetryDelayMs(new Error("Please retry in 334.9ms.")),
+    ).toBe(335);
+    expect(
+      parseRetryDelayMs(new Error('RetryInfo retryDelay: "0s"')),
+    ).toBe(0);
     expect(parseRetryDelayMs(new Error("quota exceeded"))).toBeNull();
   });
 });
