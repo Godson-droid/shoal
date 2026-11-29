@@ -14,6 +14,7 @@ import {
 } from "firebase/ai";
 import { appCheckSiteKey, firebaseConfig } from "../firebaseConfig";
 import { withQuotaRetry } from "./quotaRetry";
+import { withCallTimeout } from "./callTimeout";
 import { RollingRateLimiter } from "./rateLimiter";
 import type {
   DeviceProbe,
@@ -38,7 +39,10 @@ import type {
  * where they land, so on a browser where hybrid calls run on device
  * the pacing is harmless. As a backstop, each call is also wrapped in
  * a quota retry (see quotaRetry.ts): a 429 waits out the quota window
- * and retries the same call instead of halting the run.
+ * and retries the same call instead of halting the run. Each single
+ * SDK attempt is additionally raced against a per attempt timeout
+ * (see callTimeout.ts), so a generateContent promise that never
+ * settles fails that call instead of stalling the run forever.
  * The debug provider is available only behind the VITE_APPCHECK_DEBUG
  * environment flag, for local development with a registered debug token.
  */
@@ -155,7 +159,7 @@ export class FirebaseTransport implements ModelTransport {
     if (req.mode === "on_device") {
       const result = await withQuotaRetry(async () => {
         await this.limiter.acquire();
-        return this.deviceModel.generateContent(req.prompt);
+        return withCallTimeout(() => this.deviceModel.generateContent(req.prompt));
       });
       const source = result.response.inferenceSource;
       return {
@@ -168,7 +172,7 @@ export class FirebaseTransport implements ModelTransport {
     const model = req.purpose === "crown_judge" ? this.crownJudgeModel : this.crownModel;
     const result = await withQuotaRetry(async () => {
       await this.limiter.acquire();
-      return model.generateContent(req.prompt);
+      return withCallTimeout(() => model.generateContent(req.prompt));
     });
     return {
       text: result.response.text(),
