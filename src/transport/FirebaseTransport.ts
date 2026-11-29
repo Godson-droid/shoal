@@ -13,6 +13,7 @@ import {
   type GenerativeModel,
 } from "firebase/ai";
 import { appCheckSiteKey, firebaseConfig } from "../firebaseConfig";
+import { withQuotaRetry } from "./quotaRetry";
 import type {
   DeviceProbe,
   GenerateRequest,
@@ -29,6 +30,10 @@ import type {
  *  - The crown runs on a cloud Gemini model, where the depth lives.
  * App Check is initialised before the first AI call, using the Fraud
  * Defense (reCAPTCHA Enterprise) provider registered for this project.
+ * Every generate call is wrapped in a quota retry (see quotaRetry.ts):
+ * on the free tier the cloud fallback is limited to 15 requests per
+ * minute per model, so a 429 waits for the server supplied delay and
+ * retries the same call instead of halting the run.
  * The debug provider is available only behind the VITE_APPCHECK_DEBUG
  * environment flag, for local development with a registered debug token.
  */
@@ -141,7 +146,9 @@ export class FirebaseTransport implements ModelTransport {
   async generate(req: GenerateRequest): Promise<GenerateResult> {
     const start = performance.now();
     if (req.mode === "on_device") {
-      const result = await this.deviceModel.generateContent(req.prompt);
+      const result = await withQuotaRetry(() =>
+        this.deviceModel.generateContent(req.prompt),
+      );
       const source = result.response.inferenceSource;
       return {
         text: result.response.text(),
@@ -151,7 +158,9 @@ export class FirebaseTransport implements ModelTransport {
       };
     }
     const model = req.purpose === "crown_judge" ? this.crownJudgeModel : this.crownModel;
-    const result = await model.generateContent(req.prompt);
+    const result = await withQuotaRetry(() =>
+      model.generateContent(req.prompt),
+    );
     return {
       text: result.response.text(),
       requestedMode: req.mode,
