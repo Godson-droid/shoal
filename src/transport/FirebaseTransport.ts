@@ -113,7 +113,14 @@ export class FirebaseTransport implements ModelTransport {
   async prepareDevice(onProgress?: (progress: number) => void): Promise<void> {
     if (this.devicePrepared) return;
     try {
-      await this.deviceModel.initializeDeviceModel(onProgress);
+      // Bounded like every other wait in the transport: a device
+      // model initialisation that never settles must not park the
+      // run start forever. A timeout lands in the same catch as any
+      // other preparation failure, and hybrid mode falls back to
+      // the cloud per call, exactly as an unavailable model does.
+      await withCallTimeout(() =>
+        this.deviceModel.initializeDeviceModel(onProgress),
+      );
       this.devicePrepared = true;
     } catch {
       // The device model may be unavailable in this browser. Hybrid mode

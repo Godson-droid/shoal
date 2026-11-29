@@ -17,6 +17,20 @@
  * MIN_QUOTA_DELAY_MS is treated as unusable for a per minute quota and
  * the default wait is used instead. The transport's proactive pacing
  * (see rateLimiter.ts) is the main defence; this retry is the backstop.
+ *
+ * The opposite server behaviour shapes the cap and the deadline: a
+ * 429 for the DAILY quota carries a RetryInfo delay until the daily
+ * reset, which can be hours. Honouring that verbatim parked a single
+ * logical call in a multi hour sleep with no ledger entry and no
+ * error, which is what froze live runs silently in Spawn on
+ * 2026-11-29 (one requested wait measured at 28,801 seconds). So a
+ * parsed delay is also clamped to MAX_QUOTA_DELAY_MS, and the whole
+ * retry loop lives under an overall deadline: if the next wait would
+ * carry the call past DEFAULT_QUOTA_DEADLINE_MS, the last quota error
+ * is thrown instead, so a persistent failure surfaces as that call's
+ * error in bounded time. A per minute quota clears well inside both
+ * bounds; a daily quota cannot clear inside any sane bound, and the
+ * honest outcome for it is a visible error, not a silent wait.
  */
 
 export const DEFAULT_QUOTA_DELAY_MS = 65_000;
@@ -24,6 +38,15 @@ export const QUOTA_RETRY_BUFFER_MS = 2_000;
 export const MAX_QUOTA_RETRIES = 6;
 /** Parsed retry delays below this cannot clear a per minute quota. */
 export const MIN_QUOTA_DELAY_MS = 10_000;
+/** No single quota wait may exceed this, however long the server asks. */
+export const MAX_QUOTA_DELAY_MS = 120_000;
+/**
+ * Overall deadline for one logical call's quota retry loop. If the
+ * next wait would cross it, the last quota error is thrown instead.
+ * Ten minutes of accumulated waiting is far beyond a per minute
+ * quota window and far short of a daily reset.
+ */
+export const DEFAULT_QUOTA_DEADLINE_MS = 600_000;
 
 export type SleepFn = (ms: number) => Promise<void>;
 export type ErrorClassifier = (err: unknown) => boolean;
@@ -85,6 +108,10 @@ export interface QuotaRetryOptions {
   maxRetries?: number;
   defaultDelayMs?: number;
   bufferMs?: number;
+  /** Overall deadline for the retry loop, in milliseconds. */
+  deadlineMs?: number;
+  /** Clock, injectable for tests. Defaults to Date.now. */
+  now?: () => number;
 }
 
 /**
@@ -92,8 +119,12 @@ export interface QuotaRetryOptions {
  * wait is the server supplied delay (or the default when none is given)
  * plus a small buffer so the retry does not land on the window edge.
  * A server supplied delay under MIN_QUOTA_DELAY_MS cannot clear a per
- * minute quota, so the default wait replaces it. Non quota errors, and
- * the last quota error after the cap, are thrown unchanged.
+ * minute quota, so the default wait replaces it; a delay over
+ * MAX_QUOTA_DELAY_MS is clamped to the cap. The loop also lives under
+ * an overall deadline: once the next wait would carry the call past
+ * `deadlineMs` since the first attempt, the last quota error is
+ * thrown instead of sleeping. Non quota errors, and the last quota
+ * error after the cap or the deadline, are thrown unchanged.
  */
 export async function withQuotaRetry<T>(
   thunk: () => Promise<T>,
@@ -104,20 +135,28 @@ export async function withQuotaRetry<T>(
   const maxRetries = options.maxRetries ?? MAX_QUOTA_RETRIES;
   const defaultDelayMs = options.defaultDelayMs ?? DEFAULT_QUOTA_DELAY_MS;
   const bufferMs = options.bufferMs ?? QUOTA_RETRY_BUFFER_MS;
+  const deadlineMs = options.deadlineMs ?? DEFAULT_QUOTA_DEADLINE_MS;
+  const now = options.now ?? (() => Date.now());
 
+  const startedAt = now();
   let retries = 0;
   for (;;) {
     try {
       return await thunk();
     } catch (err) {
       if (!isQuota(err) || retries >= maxRetries) throw err;
-      retries++;
       const parsed = parseRetryDelayMs(err);
       const base =
         parsed === null || parsed < MIN_QUOTA_DELAY_MS
           ? defaultDelayMs
-          : parsed;
-      await sleep(base + bufferMs);
+          : Math.min(parsed, MAX_QUOTA_DELAY_MS);
+      const waitMs = base + bufferMs;
+      // Deadline: never start a wait that would carry this call past
+      // the overall bound. The quota error itself is thrown, so the
+      // caller records the real reason, not a synthetic timeout.
+      if (now() - startedAt + waitMs > deadlineMs) throw err;
+      retries++;
+      await sleep(waitMs);
     }
   }
 }
